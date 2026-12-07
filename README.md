@@ -8,7 +8,7 @@ A small native macOS (Apple Silicon) terminal app built with Swift + AppKit and 
 - Unicode support via SwiftTerm + CoreText font fallback
 - Multiple tabs (one shell session per tab)
 - Customizable font and colors (live apply, persisted)
-- SFTP Supports Drag & Drop Upload from local folder to Remote
+- SFTP drag & drop upload from macOS Finder/Desktop to the remote server
 - With multiple tabs open, when there is a change in an unfocused tab the title changes to Bold for easy view 
 - Keybindings:
   - `⌘T` — New Tab
