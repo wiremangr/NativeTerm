@@ -49,3 +49,19 @@ open build/NativeTerm.app
 - The app launches your login shell (`$SHELL`, fallback `/bin/zsh`).
 - For best results, run as a normal macOS app bundle (the packaging script does this).
 - Terminal emulation is provided by SwiftTerm; this app focuses on the native shell, tabs, and preferences.
+
+## Screenshots
+### Main Terminal
+<img width="1012" height="704" alt="image" src="https://github.com/user-attachments/assets/7a8a27ed-570b-4081-b401-ca3da0139a9b" />
+
+### Connection Manager
+<img width="812" height="564" alt="image" src="https://github.com/user-attachments/assets/f037e193-024a-4759-90ef-59ef44d8a46d" />
+
+### Connection Profiles Management
+<img width="1012" height="792" alt="image" src="https://github.com/user-attachments/assets/c3fb2acd-3ba4-4bd1-96d7-a2713f2a9b03" />
+
+### SFTP Session
+<img width="1292" height="844" alt="image" src="https://github.com/user-attachments/assets/701cfdca-240b-430b-a4ad-d3ffa611dda2" />
+
+
+
