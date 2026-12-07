@@ -1,0 +1,14 @@
+# Build products
+.build/
+build/
+.deps/
+*.dSYM/
+
+# Logs
+*.log
+
+# macOS
+.DS_Store
+
+# Xcode
+DerivedData/
