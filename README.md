@@ -18,6 +18,7 @@ A small native macOS (Apple Silicon) terminal app built with Swift + AppKit and 
   - `⌘N` — New Window
   - `⌘,` — Settings
   - `⌘K` — Clear buffer
+  - `⌘O` — Connection Manager
 
 ## Build & Run
 
