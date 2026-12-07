@@ -8,6 +8,8 @@ A small native macOS (Apple Silicon) terminal app built with Swift + AppKit and 
 - Unicode support via SwiftTerm + CoreText font fallback
 - Multiple tabs (one shell session per tab)
 - Customizable font and colors (live apply, persisted)
+- SFTP Supports Drag & Drop Upload from local folder to Remote
+- With multiple tabs open, when there is a change in an unfocused tab the title changes to Bold for easy view 
 - Keybindings:
   - `⌘T` — New Tab
   - `⌘W` — Close Tab
@@ -42,7 +44,7 @@ open build/NativeTerm.app
 - Config/data directory: `~/.config/NativeTerm/`
 - Terminal options: `~/.config/NativeTerm/options.conf`
 - SSH/SFTP profiles: `~/.config/NativeTerm/sessions/*.conf`
-- On first launch after upgrade, existing data from legacy `~/.config/mterminal/` is migrated automatically (missing files copied; existing files in the new location are never overwritten). The legacy directory is kept as a backup.
+
 
 ## Notes
 
