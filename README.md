@@ -19,6 +19,7 @@ A small native macOS (Apple Silicon) terminal app built with Swift + AppKit and 
   - `⌘,` — Settings
   - `⌘K` — Clear buffer
   - `⌘O` — Connection Manager
+  - `⌘ + ⇧ + Mouse Drag` - Column (rectangular) selection
 
 ## Build & Run
 
