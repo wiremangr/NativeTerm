@@ -66,6 +66,7 @@ struct TerminalLaunchConfig {
     let antiIdleEnabled: Bool
     let antiIdleIntervalSeconds: Int
     let antiIdleString: String
+    let originProfile: SessionProfile?
 
     static func ssh(profile: SessionProfile) -> TerminalLaunchConfig {
         if profile.useCustomCommand {
@@ -78,7 +79,8 @@ struct TerminalLaunchConfig {
                 fixedTitle: true,
                 antiIdleEnabled: profile.antiIdleEnabled,
                 antiIdleIntervalSeconds: max(1, profile.antiIdleIntervalSeconds),
-                antiIdleString: profile.antiIdleString.isEmpty ? " " : profile.antiIdleString
+                antiIdleString: profile.antiIdleString.isEmpty ? " " : profile.antiIdleString,
+                originProfile: profile
             )
         }
 
@@ -125,13 +127,14 @@ struct TerminalLaunchConfig {
             fixedTitle: true,
             antiIdleEnabled: profile.antiIdleEnabled,
             antiIdleIntervalSeconds: max(1, profile.antiIdleIntervalSeconds),
-            antiIdleString: profile.antiIdleString.isEmpty ? " " : profile.antiIdleString
+            antiIdleString: profile.antiIdleString.isEmpty ? " " : profile.antiIdleString,
+            originProfile: profile
         )
     }
 }
 
 @MainActor
-final class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate, NSTextFieldDelegate {
+final class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate, NSTextFieldDelegate, NSMenuItemValidation {
     private let terminalView: NativeTerminalView
     private var processStarted = false
     private var processRunning = false
@@ -309,6 +312,13 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         menu.addItem(.separator())
         let selectAllItem = NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "")
         menu.addItem(selectAllItem)
+        menu.addItem(.separator())
+        let openSFTPItem = NSMenuItem(title: "Open SFTP for This SSH Session", action: #selector(openSFTPForCurrentSession(_:)), keyEquivalent: "")
+        openSFTPItem.target = self
+        menu.addItem(openSFTPItem)
+        let cloneItem = NSMenuItem(title: "Clone This Session", action: #selector(cloneCurrentSession(_:)), keyEquivalent: "")
+        cloneItem.target = self
+        menu.addItem(cloneItem)
         terminalView.menu = menu
     }
 
@@ -678,6 +688,22 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         terminalView.send(bytes)
     }
 
+    var originSSHProfile: SessionProfile? {
+        launchConfig?.originProfile
+    }
+
+    @objc func openSFTPForCurrentSession(_ sender: Any?) {
+        guard let profile = originSSHProfile else { return }
+        let latest = SessionStore.shared.loadProfiles().first(where: { $0.fileName == profile.fileName }) ?? profile
+        SFTPWindowController.shared.showAndConnect(profile: latest)
+    }
+
+    @objc func cloneCurrentSession(_ sender: Any?) {
+        guard let profile = originSSHProfile else { return }
+        let latest = SessionStore.shared.loadProfiles().first(where: { $0.fileName == profile.fileName }) ?? profile
+        TerminalWindowController.openSSHSession(profile: latest)
+    }
+
     func terminateProcess() {
         // Only terminate if we started one.
         processRunning = false
@@ -690,6 +716,15 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
     func focusTerminal() {
         guard terminalView.window != nil else { return }
         terminalView.window?.makeFirstResponder(terminalView)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(openSFTPForCurrentSession(_:)), #selector(cloneCurrentSession(_:)):
+            return originSSHProfile != nil
+        default:
+            return true
+        }
     }
 
     @objc func clearBuffer(_ sender: Any?) {

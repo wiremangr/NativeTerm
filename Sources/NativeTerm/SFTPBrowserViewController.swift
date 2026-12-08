@@ -346,6 +346,22 @@ final class SFTPBrowserViewController: NSViewController {
         }
     }
 
+    func selectAndConnect(profile: SessionProfile) {
+        selectProfile(profile)
+        guard let selected = selectedProfile else { return }
+        if isConnected {
+            // Already connected to the requested profile.
+            if client != nil, selected.fileName == profile.fileName {
+                status("Connected to \(selected.name)")
+                return
+            }
+            disconnectPressed(self)
+            selectProfile(profile)
+        }
+        guard let target = selectedProfile else { return }
+        Task { await connect(profile: target) }
+    }
+
     private func reloadProfiles() {
         profiles = SessionStore.shared.loadProfiles()
         profilePopup.removeAllItems()
@@ -410,6 +426,7 @@ final class SFTPBrowserViewController: NSViewController {
     }
 
     private func connect(profile: SessionProfile) async {
+        clearMessages()
         status("Connecting to \(profile.name)…")
         log("Connecting to \(profile.name)…")
 
@@ -907,13 +924,16 @@ final class SFTPBrowserViewController: NSViewController {
         view.scrollToEndOfDocument(nil)
     }
 
+    private func clearMessages() {
+        messagesLog.string = ""
+    }
+
     private func logTransferChunk(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         // avoid spamming UI with too much
-        if trimmed.count < 500 {
-            logTransfer(trimmed)
-        }
+        guard trimmed.count < 500 else { return }
+        logTransfer(trimmed)
     }
 
     private func updateUIState() {

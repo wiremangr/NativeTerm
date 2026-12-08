@@ -28,6 +28,13 @@ final class SFTPWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func showAndConnect(profile: SessionProfile) {
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        browser.selectAndConnect(profile: profile)
+    }
+
     func windowWillClose(_ notification: Notification) {
         browser.disconnectOnClose()
     }

@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var windowControllers: [TerminalWindowController] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -76,6 +76,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         group.selectedWindow = target
     }
 
+    private func activeTerminalViewController() -> TerminalViewController? {
+        guard let keyWindow = NSApp.keyWindow,
+              let vc = keyWindow.contentViewController as? TerminalViewController else { return nil }
+        return vc
+    }
+
+    @objc func openSFTPForCurrentSession(_ sender: Any?) {
+        activeTerminalViewController()?.openSFTPForCurrentSession(sender)
+    }
+
+    @objc func cloneCurrentSession(_ sender: Any?) {
+        activeTerminalViewController()?.cloneCurrentSession(sender)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(openSFTPForCurrentSession(_:)), #selector(cloneCurrentSession(_:)):
+            return activeTerminalViewController()?.originSSHProfile != nil
+        default:
+            return true
+        }
+    }
+
     // MARK: - Menu
 
     private func buildMainMenu() -> NSMenu {
@@ -121,6 +144,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         connectionsItem.keyEquivalentModifierMask = [.command]
         connectionsItem.target = self
         fileMenu.addItem(connectionsItem)
+
+        let openSFTPItem = NSMenuItem(title: "Open SFTP for This SSH Session", action: #selector(openSFTPForCurrentSession(_:)), keyEquivalent: "")
+        openSFTPItem.target = self
+        fileMenu.addItem(openSFTPItem)
+
+        let cloneItem = NSMenuItem(title: "Clone This Session", action: #selector(cloneCurrentSession(_:)), keyEquivalent: "")
+        cloneItem.target = self
+        fileMenu.addItem(cloneItem)
 
         fileMenu.addItem(.separator())
         let closeTab = NSMenuItem(title: "Close Tab", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")

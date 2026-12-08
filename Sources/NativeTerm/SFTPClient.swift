@@ -28,6 +28,8 @@ final class SFTPClient: @unchecked Sendable {
     private let controlPath: String
     private var activeProcesses: [Process] = []
     private let lock = NSLock()
+    private var session: PersistentSFTPSession?
+    private let sessionLock = NSLock()
 
     init(info: SFTPConnectionInfo) {
         self.info = info
@@ -42,13 +44,37 @@ final class SFTPClient: @unchecked Sendable {
     // MARK: - Public
 
     func connect(test: Bool = false) async throws {
-        // Establish master connection using ssh -M -N -f or a quick sftp command.
-        // We'll do a simple no-op batch to establish ControlMaster.
-        let cmd = test ? "pwd" : "pwd"
-        _ = try await runSFTPBatchAsync(commands: [cmd], allowInteractiveAuth: true)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let s = try self.startPersistentSession()
+                    do {
+                        // Verify session is responsive.
+                        _ = try s.execute("pwd", timeout: 20)
+                    } catch {
+                        s.close()
+                        throw error
+                    }
+                    self.sessionLock.lock()
+                    let old = self.session
+                    self.session = s
+                    self.sessionLock.unlock()
+                    old?.close()
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
     }
 
     func disconnect() {
+        sessionLock.lock()
+        let s = session
+        session = nil
+        sessionLock.unlock()
+        s?.close()
+
         lock.lock()
         let procs = activeProcesses
         activeProcesses.removeAll()
@@ -56,7 +82,7 @@ final class SFTPClient: @unchecked Sendable {
         for p in procs {
             if p.isRunning { p.terminate() }
         }
-        // Ask master to exit
+        // Ask master to exit (best-effort cleanup for any leftover control socket).
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         proc.arguments = ["-O", "exit", "-o", "ControlPath=\(controlPath)", targetHost()]
@@ -65,6 +91,30 @@ final class SFTPClient: @unchecked Sendable {
         try? proc.run()
         proc.waitUntilExit()
         try? FileManager.default.removeItem(atPath: controlPath)
+    }
+
+    private func activeSession() throws -> PersistentSFTPSession {
+        sessionLock.lock()
+        let s = session
+        sessionLock.unlock()
+        guard let s else {
+            throw ClientError.connectionFailed("Not connected.")
+        }
+        return s
+    }
+
+    private func runSessionCommand(_ command: String, timeout: TimeInterval = 60, progress: (@Sendable (String) -> Void)? = nil) async throws -> PersistentSFTPSession.Result {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let s = try self.activeSession()
+                    let r = try s.execute(command, timeout: timeout, progress: progress)
+                    cont.resume(returning: r)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
     }
 
     struct ListingDiagnostics {
@@ -78,11 +128,11 @@ final class SFTPClient: @unchecked Sendable {
     private(set) var lastListingDiagnostics: ListingDiagnostics?
 
     func remoteWorkingDirectory() async throws -> String {
-        let result = try await runSFTPBatchAsync(commands: ["pwd"], allowInteractiveAuth: false)
-        NSLog("[SFTP] pwd exit=%d stdout=%@ stderr=%@", result.exitCode, result.stdout, result.stderr)
-        if result.exitCode != 0 {
-            let msg = result.stderr.isEmpty ? result.stdout : result.stderr
-            throw ClientError.commandFailed(msg.trimmingCharacters(in: .whitespacesAndNewlines))
+        let result = try await runSessionCommand("pwd", timeout: 20)
+        NSLog("[SFTP] pwd isError=%@ stdout=%@ stderr=%@", String(result.isError), result.stdout, result.stderr)
+        if result.isError {
+            let msg = formatSFTPErrorString(stdout: result.stdout, stderr: result.stderr, fallback: "pwd failed")
+            throw ClientError.commandFailed(msg)
         }
         let out = result.stdout
         for line in out.components(separatedBy: .newlines) {
@@ -105,24 +155,24 @@ final class SFTPClient: @unchecked Sendable {
     func listDirectory(path: String) async throws -> [FileItem] {
         let remotePath = normalizeRemotePath(path)
         let command = "ls -la \(sftpQuote(remotePath))"
-        let result = try await runSFTPBatchAsync(commands: [command], allowInteractiveAuth: false)
+        let result = try await runSessionCommand(command, timeout: 60)
 
-        NSLog("[SFTP] listDirectory path=%@ exit=%d", remotePath, result.exitCode)
+        NSLog("[SFTP] listDirectory path=%@ isError=%@", remotePath, String(result.isError))
         NSLog("[SFTP] raw stdout (%ld bytes):\n%@", result.stdout.utf8.count, result.stdout)
         if !result.stderr.isEmpty {
             NSLog("[SFTP] raw stderr:\n%@", result.stderr)
         }
 
-        if result.exitCode != 0 {
-            let msg = result.stderr.isEmpty ? result.stdout : result.stderr
-            throw ClientError.commandFailed(msg.trimmingCharacters(in: .whitespacesAndNewlines))
+        if result.isError {
+            let msg = formatSFTPErrorString(stdout: result.stdout, stderr: result.stderr, fallback: "ls failed: \(remotePath)")
+            throw ClientError.commandFailed(msg)
         }
 
         let parsed = parseLSOutput(result.stdout, directoryPath: remotePath)
         var diag = parsed.diagnostics
         diag.rawStdout = result.stdout
         diag.rawStderr = result.stderr
-        diag.exitCode = result.exitCode
+        diag.exitCode = result.isError ? 1 : 0
         diag.parsedCount = parsed.items.count
         diag.passedToUI = parsed.items.count
         lastListingDiagnostics = diag
@@ -138,17 +188,17 @@ final class SFTPClient: @unchecked Sendable {
     }
 
     func makeDirectory(path: String) async throws {
-        let r = try await runSFTPBatchAsync(commands: ["mkdir \(sftpQuote(path))"], allowInteractiveAuth: false)
-        if r.exitCode != 0 { throw ClientError.commandFailed(r.stderr.isEmpty ? r.stdout : r.stderr) }
+        let r = try await runSessionCommand("mkdir \(sftpQuote(path))", timeout: 30)
+        if r.isError { throw ClientError.commandFailed(formatSFTPErrorString(stdout: r.stdout, stderr: r.stderr, fallback: "mkdir failed: \(path)")) }
     }
 
     func removeFile(path: String) async throws {
         let target = normalizeRemotePathString(path)
         NSLog("[SFTP][DEL] rm file: %@", target)
-        let r = try await runSFTPBatchAsync(commands: ["rm \(sftpQuote(target))"], allowInteractiveAuth: false)
-        NSLog("[SFTP][DEL] rm result exit=%d stdout=%@ stderr=%@", r.exitCode, r.stdout, r.stderr)
-        if r.exitCode != 0 {
-            let err = formatSFTPError(r, fallback: "Failed to remove file: \(target)")
+        let r = try await runSessionCommand("rm \(sftpQuote(target))", timeout: 30)
+        NSLog("[SFTP][DEL] rm result isError=%@ stdout=%@ stderr=%@", String(r.isError), r.stdout, r.stderr)
+        if r.isError {
+            let err = formatSFTPErrorString(stdout: r.stdout, stderr: r.stderr, fallback: "Failed to remove file: \(target)")
             throw ClientError.commandFailed("rm \(target): \(err)")
         }
     }
@@ -190,11 +240,7 @@ final class SFTPClient: @unchecked Sendable {
         var dirsDeleted = 0
         progress?("[SFTP][DELETE] Starting recursive deletion: \(target)")
 
-        let session = try startPersistentSession()
-        defer {
-            NSLog("[SFTP][DEL] closing persistent session")
-            session.close()
-        }
+        let session = try activeSession()
         try removeDirectoryRecursive(path: target, root: target, session: session, progress: progress, filesDeleted: &filesDeleted, dirsDeleted: &dirsDeleted)
 
         let elapsed = String(format: "%.2f", Date().timeIntervalSince(started))
@@ -308,37 +354,37 @@ final class SFTPClient: @unchecked Sendable {
     }
 
     func rename(from: String, to: String) async throws {
-        let r = try await runSFTPBatchAsync(commands: ["rename \(sftpQuote(from)) \(sftpQuote(to))"], allowInteractiveAuth: false)
-        if r.exitCode != 0 { throw ClientError.commandFailed(r.stderr.isEmpty ? r.stdout : r.stderr) }
+        let r = try await runSessionCommand("rename \(sftpQuote(from)) \(sftpQuote(to))", timeout: 30)
+        if r.isError { throw ClientError.commandFailed(formatSFTPErrorString(stdout: r.stdout, stderr: r.stderr, fallback: "rename failed: \(from)")) }
     }
 
     func chmod(path: String, mode: String) async throws {
-        let r = try await runSFTPBatchAsync(commands: ["chmod \(mode) \(sftpQuote(path))"], allowInteractiveAuth: false)
-        if r.exitCode != 0 { throw ClientError.commandFailed(r.stderr.isEmpty ? r.stdout : r.stderr) }
+        let r = try await runSessionCommand("chmod \(mode) \(sftpQuote(path))", timeout: 30)
+        if r.isError { throw ClientError.commandFailed(formatSFTPErrorString(stdout: r.stdout, stderr: r.stderr, fallback: "chmod failed: \(path)")) }
     }
 
-    func download(remotePath: String, localPath: String, isDirectory: Bool, progress: @escaping (String) -> Void) async throws {
+    func download(remotePath: String, localPath: String, isDirectory: Bool, progress: @escaping @Sendable (String) -> Void) async throws {
         let localDir = (localPath as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: localDir, withIntermediateDirectories: true)
         let flag = isDirectory ? "-r " : ""
         // Use lcd then get
-        let cmds = [
-            "lcd \(sftpQuote(localDir))",
-            "get \(flag)\(sftpQuote(remotePath)) \(sftpQuote((localPath as NSString).lastPathComponent))"
-        ]
-        let r = try await runSFTPBatchAsync(commands: cmds, allowInteractiveAuth: false, progress: progress)
-        if r.exitCode != 0 { throw ClientError.commandFailed(r.stderr.isEmpty ? r.stdout : r.stderr) }
+        let r1 = try await runSessionCommand("lcd \(sftpQuote(localDir))", timeout: 30)
+        if r1.isError {
+            throw ClientError.commandFailed(formatSFTPErrorString(stdout: r1.stdout, stderr: r1.stderr, fallback: "lcd failed: \(localDir)"))
+        }
+        let r = try await runSessionCommand("get \(flag)\(sftpQuote(remotePath)) \(sftpQuote((localPath as NSString).lastPathComponent))", timeout: 3600, progress: progress)
+        if r.isError { throw ClientError.commandFailed(formatSFTPErrorString(stdout: r.stdout, stderr: r.stderr, fallback: "download failed: \(remotePath)")) }
     }
 
-    func upload(localPath: String, remotePath: String, isDirectory: Bool, progress: @escaping (String) -> Void) async throws {
+    func upload(localPath: String, remotePath: String, isDirectory: Bool, progress: @escaping @Sendable (String) -> Void) async throws {
         let remoteDir = (remotePath as NSString).deletingLastPathComponent
         let flag = isDirectory ? "-r " : ""
-        let cmds = [
-            "cd \(sftpQuote(remoteDir))",
-            "put \(flag)\(sftpQuote(localPath)) \(sftpQuote((remotePath as NSString).lastPathComponent))"
-        ]
-        let r = try await runSFTPBatchAsync(commands: cmds, allowInteractiveAuth: false, progress: progress)
-        if r.exitCode != 0 { throw ClientError.commandFailed(r.stderr.isEmpty ? r.stdout : r.stderr) }
+        let r1 = try await runSessionCommand("cd \(sftpQuote(remoteDir))", timeout: 30)
+        if r1.isError {
+            throw ClientError.commandFailed(formatSFTPErrorString(stdout: r1.stdout, stderr: r1.stderr, fallback: "cd failed: \(remoteDir)"))
+        }
+        let r = try await runSessionCommand("put \(flag)\(sftpQuote(localPath)) \(sftpQuote((remotePath as NSString).lastPathComponent))", timeout: 3600, progress: progress)
+        if r.isError { throw ClientError.commandFailed(formatSFTPErrorString(stdout: r.stdout, stderr: r.stderr, fallback: "upload failed: \(localPath)")) }
     }
 
     func stat(path: String) async throws -> FileItem? {
@@ -1035,11 +1081,18 @@ private final class PipeAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = Data()
     private let sem = DispatchSemaphore(value: 0)
+    private var onAppend: (@Sendable (Data) -> Void)?
+
+    func setOnAppend(_ handler: (@Sendable (Data) -> Void)?) {
+        lock.lock(); onAppend = handler; lock.unlock()
+    }
 
     func append(_ data: Data) {
         lock.lock()
         buffer.append(data)
+        let handler = onAppend
         lock.unlock()
+        handler?(data)
         sem.signal()
     }
 
@@ -1132,9 +1185,13 @@ private final class PersistentSFTPSession: @unchecked Sendable {
         _ = stderrAcc.consume(through: errSentinel)
     }
 
-    func execute(_ command: String, timeout: TimeInterval = 60) throws -> Result {
+    func execute(_ command: String, timeout: TimeInterval = 60, progress: (@Sendable (String) -> Void)? = nil) throws -> Result {
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            stdoutAcc.setOnAppend(nil)
+            stderrAcc.setOnAppend(nil)
+            lock.unlock()
+        }
         if closed { throw SFTPClient.ClientError.connectionFailed("SFTP session is closed.") }
         guard process.isRunning else {
             throw SFTPClient.ClientError.connectionFailed("SFTP session is not running.")
@@ -1146,6 +1203,10 @@ private final class PersistentSFTPSession: @unchecked Sendable {
         let line = "\(command)\n!echo \(errSentinel) 1>&2\n!echo \(outSentinel)\n"
         guard let data = line.data(using: .utf8) else {
             throw SFTPClient.ClientError.commandFailed("Could not encode SFTP command.")
+        }
+        if let progress {
+            stdoutAcc.setOnAppend { d in if let s = String(data: d, encoding: .utf8), !s.isEmpty { progress(s) } }
+            stderrAcc.setOnAppend { d in if let s = String(data: d, encoding: .utf8), !s.isEmpty { progress(s) } }
         }
         try stdinHandle.write(contentsOf: data)
 
