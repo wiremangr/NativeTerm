@@ -19,6 +19,7 @@ A small native macOS (Apple Silicon) terminal app built with Swift + AppKit and 
   - `⌘,` — Settings
   - `⌘K` — Clear buffer
   - `⌘O` — Connection Manager
+  - ⌘F — Find in scrollback (Previous, Next, From Beginning)
   - `⌘ + ⇧ + Mouse Drag` - Column (rectangular) selection
 
 ## Build & Run
