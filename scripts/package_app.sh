@@ -12,7 +12,8 @@ MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 DEPS_DIR="$ROOT/.deps"
 SWIFTTERM_DIR="$DEPS_DIR/SwiftTerm"
-SWIFTTERM_REF="${SWIFTTERM_REF:-main}"
+
+./scripts/prepare_swiftterm.sh
 
 mkdir -p "$ROOT/build"
 
@@ -47,7 +48,7 @@ package_bundle() {
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.0.1</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -86,16 +87,6 @@ build_manual() {
   echo "==> SwiftPM unavailable on this system, using direct swiftc build..."
   local SDK
   SDK="$(xcrun --show-sdk-path)"
-
-  if [[ ! -d "$SWIFTTERM_DIR/.git" ]]; then
-    echo "==> Fetching SwiftTerm (${SWIFTTERM_REF})..."
-    mkdir -p "$DEPS_DIR"
-    rm -rf "$SWIFTTERM_DIR"
-    git clone --depth 1 --branch "$SWIFTTERM_REF" https://github.com/migueldeicaza/SwiftTerm.git "$SWIFTTERM_DIR" 2>/dev/null || \
-      git clone --depth 1 https://github.com/migueldeicaza/SwiftTerm.git "$SWIFTTERM_DIR"
-  else
-    echo "==> Using cached SwiftTerm at $SWIFTTERM_DIR"
-  fi
 
   local STUB="$DEPS_DIR/SwiftTermBuildInfo.swift"
   cat > "$STUB" << 'SWIFT'

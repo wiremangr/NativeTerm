@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import SwiftTerm
 
 private extension NSEvent {
@@ -12,6 +13,168 @@ private extension NSEvent {
         if flags.contains(.capsLock) { cgFlags.insert(.maskAlphaShift) }
         cg.flags = cgFlags
         return NSEvent(cgEvent: cg)
+    }
+}
+
+private struct TerminalPlainTextStreamDecoder {
+    private enum State {
+        case normal
+        case escape
+        case csi
+        case osc
+        case oscEsc
+        case stringSequence
+        case stringEsc
+        case charsetEscape
+    }
+
+    private var state: State = .normal
+    private var pendingUTF8: [UInt8] = []
+    private var pendingCarriageReturn = false
+
+    mutating func append(_ bytes: ArraySlice<UInt8>) -> String {
+        if bytes.isEmpty { return "" }
+        pendingUTF8.append(contentsOf: bytes)
+        let decoded = decodePendingUTF8(flush: false)
+        return sanitize(decoded)
+    }
+
+    mutating func finish() -> String {
+        var text = ""
+        if !pendingUTF8.isEmpty {
+            let flushed = String(decoding: pendingUTF8, as: UTF8.self)
+            pendingUTF8.removeAll(keepingCapacity: true)
+            text += sanitize(flushed)
+        }
+        // If we ended mid-escape, drop the incomplete control sequence silently.
+        state = .normal
+        if pendingCarriageReturn {
+            pendingCarriageReturn = false
+            text += "\n"
+        }
+        return text
+    }
+
+    private mutating func decodePendingUTF8(flush: Bool) -> String {
+        guard !pendingUTF8.isEmpty else { return "" }
+        var output = ""
+        output.reserveCapacity(pendingUTF8.count)
+        var index = 0
+        let bytes = pendingUTF8
+        while index < bytes.count {
+            let b = bytes[index]
+            let expected: Int
+            if b & 0x80 == 0 { expected = 1 }
+            else if b & 0xE0 == 0xC0 { expected = 2 }
+            else if b & 0xF0 == 0xE0 { expected = 3 }
+            else if b & 0xF8 == 0xF0 { expected = 4 }
+            else {
+                output.append("\u{FFFD}")
+                index += 1
+                continue
+            }
+
+            if index + expected > bytes.count {
+                break // incomplete sequence; keep pending
+            }
+
+            let seq = Array(bytes[index..<(index + expected)])
+            if Self.isValidUTF8(seq) {
+                output.append(String(decoding: seq, as: UTF8.self))
+                index += expected
+            } else {
+                output.append("\u{FFFD}")
+                index += 1
+            }
+        }
+
+        if index > 0 {
+            pendingUTF8.removeFirst(index)
+        }
+        if flush && !pendingUTF8.isEmpty {
+            output.append(String(decoding: pendingUTF8, as: UTF8.self))
+            pendingUTF8.removeAll(keepingCapacity: true)
+        }
+        return output
+    }
+
+    private mutating func sanitize(_ text: String) -> String {
+        var out = String()
+        out.reserveCapacity(text.count)
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            switch state {
+            case .normal:
+                if pendingCarriageReturn {
+                    pendingCarriageReturn = false
+                    if v == 0x0A {
+                        out.append("\n")
+                        continue
+                    }
+                    out.append("\n")
+                }
+                switch v {
+                case 0x0D:
+                    pendingCarriageReturn = true
+                case 0x0A:
+                    out.append("\n")
+                case 0x09:
+                    out.append("\t")
+                case 0x1B:
+                    state = .escape
+                case 0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F, 0x7F:
+                    continue
+                default:
+                    if let s = UnicodeScalar(v) { out.unicodeScalars.append(s) }
+                }
+            case .escape:
+                switch v {
+                case 0x5B: state = .csi
+                case 0x5D: state = .osc
+                case 0x50, 0x58, 0x5E, 0x5F: state = .stringSequence
+                case 0x20...0x2F: state = .charsetEscape
+                default: state = .normal // single-char ESC sequence consumed
+                }
+            case .csi:
+                if v >= 0x40 && v <= 0x7E { state = .normal }
+            case .osc:
+                if v == 0x07 { state = .normal }
+                else if v == 0x1B { state = .oscEsc }
+            case .oscEsc:
+                state = (v == 0x5C) ? .normal : (v == 0x1B ? .oscEsc : .osc)
+            case .stringSequence:
+                if v == 0x1B { state = .stringEsc }
+            case .stringEsc:
+                state = (v == 0x5C) ? .normal : (v == 0x1B ? .stringEsc : .stringSequence)
+            case .charsetEscape:
+                state = .normal
+            }
+        }
+        return out
+    }
+
+    private static func isValidUTF8(_ seq: [UInt8]) -> Bool {
+        switch seq.count {
+        case 1:
+            return seq[0] < 0x80
+        case 2:
+            return seq[0] >= 0xC2 && (seq[1] & 0xC0) == 0x80
+        case 3:
+            let b0 = seq[0], b1 = seq[1], b2 = seq[2]
+            guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return false }
+            return (b0 == 0xE0 && b1 >= 0xA0) ||
+                   (b0 >= 0xE1 && b0 <= 0xEC) ||
+                   (b0 == 0xED && b1 <= 0x9F) ||
+                   (b0 >= 0xEE && b0 <= 0xEF)
+        case 4:
+            let b0 = seq[0], b1 = seq[1], b2 = seq[2], b3 = seq[3]
+            guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return false }
+            return (b0 == 0xF0 && b1 >= 0x90 && b1 <= 0xBF) ||
+                   (b0 >= 0xF1 && b0 <= 0xF3) ||
+                   (b0 == 0xF4 && b1 <= 0x8F)
+        default:
+            return false
+        }
     }
 }
 
@@ -144,6 +307,12 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
     private var suppressUnreadUntil: Date?
     private var lastKnownTitle: String = "Terminal"
 
+    // Session logging (plain text, per terminal tab/session)
+    private var isLoggingSession = false
+    private var logFileHandle: FileHandle?
+    private var logFileURL: URL?
+    private var logDecoder = TerminalPlainTextStreamDecoder()
+
     // Find bar
     private let findBar = NSView()
     private let findField = NSTextField()
@@ -200,9 +369,9 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         terminalView.processDelegate = self
         applyPreferences()
         setupContextMenu()
-        terminalView.setProcessOutputHandler { [weak self] in
+        terminalView.setProcessOutputBytesHandler { [weak self] bytes in
             DispatchQueue.main.async {
-                self?.handleTerminalOutputBatch()
+                self?.handleTerminalOutputBatch(bytes)
             }
         }
 
@@ -313,6 +482,13 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         let selectAllItem = NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "")
         menu.addItem(selectAllItem)
         menu.addItem(.separator())
+        let saveSessionItem = NSMenuItem(title: "Save Session…", action: #selector(saveSessionAs(_:)), keyEquivalent: "")
+        saveSessionItem.target = self
+        menu.addItem(saveSessionItem)
+        let logItem = NSMenuItem(title: logSessionMenuTitle(), action: #selector(toggleLogSession(_:)), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
+        menu.addItem(.separator())
         let openSFTPItem = NSMenuItem(title: "Open SFTP for This SSH Session", action: #selector(openSFTPForCurrentSession(_:)), keyEquivalent: "")
         openSFTPItem.target = self
         menu.addItem(openSFTPItem)
@@ -373,12 +549,15 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
             let shell = Preferences.shared.shellPath
             let shellName = "-" + (URL(fileURLWithPath: shell).lastPathComponent)
             let env = Self.makeEnvironment(shell: shell)
+            let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+            let startDirectory = homeDir.isEmpty ? NSHomeDirectory() : homeDir
 
             terminalView.startProcess(
                 executable: shell,
                 args: ["-l"],
                 environment: env,
-                execName: shellName
+                execName: shellName,
+                currentDirectory: startDirectory
             )
         }
         processRunning = true
@@ -643,11 +822,164 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         applyTabTitle()
     }
 
-    private func handleTerminalOutputBatch() {
+    private func handleTerminalOutputBatch(_ bytes: ArraySlice<UInt8>) {
         guard processRunning else { return }
-        if let until = suppressUnreadUntil, Date() < until { return }
+        if let until = suppressUnreadUntil, Date() < until {
+            appendLogOutput(bytes)
+            return
+        }
+        appendLogOutput(bytes)
         markUnreadIfNeeded()
     }
+
+    // MARK: - Session save/log
+
+    func isLoggingActive() -> Bool { isLoggingSession }
+
+    func logSessionMenuTitle() -> String {
+        isLoggingSession ? "Stop Log Session" : "Start Log Session…"
+    }
+
+    @objc func toggleLogSession(_ sender: Any?) {
+        if isLoggingSession {
+            stopLogSession(flush: true, notifyOnError: true)
+        } else {
+            startLogSession()
+        }
+    }
+
+    @objc func saveSessionAs(_ sender: Any?) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = defaultSessionFilename(prefix: "session", ext: "txt")
+        panel.title = "Save Session"
+        panel.prompt = "Save"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let data = exportSessionTextData()
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            showErrorAlert(title: "Could not save session", message: error.localizedDescription)
+        }
+    }
+
+    private func startLogSession() {
+        guard !isLoggingSession else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = defaultSessionFilename(prefix: "session-log", ext: "txt")
+        panel.title = "Start Log Session"
+        panel.prompt = "Start"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: url.path) {
+                _ = fm.createFile(atPath: url.path, contents: nil)
+            } else {
+                try Data().write(to: url, options: .atomic)
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.seekToEnd()
+            logFileHandle = handle
+            logFileURL = url
+            logDecoder = TerminalPlainTextStreamDecoder()
+            isLoggingSession = true
+            refreshContextMenuLogItemTitle()
+        } catch {
+            try? logFileHandle?.close()
+            logFileHandle = nil
+            logFileURL = nil
+            isLoggingSession = false
+            refreshContextMenuLogItemTitle()
+            showErrorAlert(title: "Could not start log session", message: error.localizedDescription)
+        }
+    }
+
+    private func stopLogSession(flush: Bool, notifyOnError: Bool) {
+        guard isLoggingSession || logFileHandle != nil else { return }
+        var writeError: Error?
+        if flush, let handle = logFileHandle {
+            let tail = logDecoder.finish()
+            if !tail.isEmpty {
+                do {
+                    try handle.write(contentsOf: Data(tail.utf8))
+                } catch {
+                    writeError = error
+                }
+            }
+        } else {
+            _ = logDecoder.finish()
+        }
+        do {
+            try logFileHandle?.close()
+        } catch {
+            if writeError == nil { writeError = error }
+        }
+        logFileHandle = nil
+        logFileURL = nil
+        isLoggingSession = false
+        refreshContextMenuLogItemTitle()
+        if let writeError, notifyOnError {
+            showErrorAlert(title: "Could not finish log session", message: writeError.localizedDescription)
+        }
+    }
+
+    private func appendLogOutput(_ bytes: ArraySlice<UInt8>) {
+        guard isLoggingSession, let handle = logFileHandle else { return }
+        let text = logDecoder.append(bytes)
+        guard !text.isEmpty else { return }
+        do {
+            try handle.write(contentsOf: Data(text.utf8))
+        } catch {
+            stopLogSession(flush: false, notifyOnError: true)
+            showErrorAlert(title: "Logging stopped", message: error.localizedDescription)
+        }
+    }
+
+    private func exportSessionTextData() -> Data {
+        let buffer = terminalView.getBufferAsData(kind: .active, encoding: .utf8)
+        guard let raw = String(data: buffer, encoding: .utf8) else { return buffer }
+        var text = stripANSIForSave(raw)
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while let last = lines.last, last.isEmpty {
+            lines.removeLast()
+        }
+        text = lines.joined(separator: "\n")
+        return Data(text.utf8)
+    }
+
+    private func stripANSIForSave(_ text: String) -> String {
+        var decoder = TerminalPlainTextStreamDecoder()
+        let cleaned = decoder.append(ArraySlice(text.utf8)) + decoder.finish()
+        return cleaned
+    }
+
+    private func refreshContextMenuLogItemTitle() {
+        guard let menu = terminalView.menu else { return }
+        for item in menu.items where item.action == #selector(toggleLogSession(_:)) {
+            item.title = logSessionMenuTitle()
+        }
+    }
+
+    private func defaultSessionFilename(prefix: String, ext: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        return "\(prefix)-\(formatter.string(from: Date())).\(ext)"
+    }
+
+    private func showErrorAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
 
     @objc private func windowDidBecomeKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === view.window else { return }
@@ -708,6 +1040,7 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         // Only terminate if we started one.
         processRunning = false
         stopAntiIdleTimer()
+        stopLogSession(flush: true, notifyOnError: false)
         if processStarted {
             terminalView.terminate()
         }
@@ -722,6 +1055,11 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         switch menuItem.action {
         case #selector(openSFTPForCurrentSession(_:)), #selector(cloneCurrentSession(_:)):
             return originSSHProfile != nil
+        case #selector(saveSessionAs(_:)):
+            return true
+        case #selector(toggleLogSession(_:)):
+            menuItem.title = logSessionMenuTitle()
+            return true
         default:
             return true
         }
@@ -769,6 +1107,7 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         processRunning = false
         stopAntiIdleTimer()
+        stopLogSession(flush: true, notifyOnError: false)
         // Close the tab/window when the shell exits.
         view.window?.close()
     }

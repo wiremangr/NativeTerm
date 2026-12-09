@@ -2,6 +2,18 @@
 
 All notable changes to NativeTerm are documented in this file.
 
+## [1.0.1] - 2026-12-09
+
+### Added
+- **Save Session**: export the current terminal session to a user-selected plain-text (`.txt`) file from the File menu or terminal context menu. The export includes the full available scrollback buffer and visible screen content and saves clean plain text (ANSI/control sequences removed).
+- **Log Session**: record terminal output and echoed user input to a user-selected plain-text (`.txt`) file. A single dynamic menu item in the File menu and terminal context menu toggles between "Start Log Session…" and "Stop Log Session". Logging is per terminal tab/session, records echoed output only (no duplicate sent-input logging), strips ANSI/control sequences, and closes the log file cleanly when stopped or when the session closes.
+
+### Changed
+- **SwiftTerm dependency/build consistency**: pinned SwiftTerm to revision `2b534ab8baa1b692f53e820cfebf05f1acaa5085` and aligned SPM and `scripts/package_app.sh` manual fallback builds to the same local `.deps/SwiftTerm` source.
+
+### Fixed
+- **Local terminal startup directory**: new local terminal windows/tabs now start in the user's home directory (`$HOME`) instead of the filesystem root. SSH session startup behavior is unchanged.
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

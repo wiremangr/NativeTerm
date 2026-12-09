@@ -90,10 +90,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         activeTerminalViewController()?.cloneCurrentSession(sender)
     }
 
+    @objc func saveSessionAction(_ sender: Any?) {
+        activeTerminalViewController()?.saveSessionAs(sender)
+    }
+
+    @objc func toggleLogSessionAction(_ sender: Any?) {
+        activeTerminalViewController()?.toggleLogSession(sender)
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(openSFTPForCurrentSession(_:)), #selector(cloneCurrentSession(_:)):
             return activeTerminalViewController()?.originSSHProfile != nil
+        case #selector(saveSessionAction(_:)):
+            return activeTerminalViewController() != nil
+        case #selector(toggleLogSessionAction(_:)):
+            if let vc = activeTerminalViewController() {
+                menuItem.title = vc.logSessionMenuTitle()
+                return true
+            }
+            menuItem.title = "Start Log Session…"
+            return false
         default:
             return true
         }
@@ -152,6 +169,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let cloneItem = NSMenuItem(title: "Clone This Session", action: #selector(cloneCurrentSession(_:)), keyEquivalent: "")
         cloneItem.target = self
         fileMenu.addItem(cloneItem)
+
+        fileMenu.addItem(.separator())
+        let saveSessionItem = NSMenuItem(title: "Save Session…", action: #selector(saveSessionAction(_:)), keyEquivalent: "")
+        saveSessionItem.target = self
+        fileMenu.addItem(saveSessionItem)
+
+        let logSessionItem = NSMenuItem(title: "Start Log Session…", action: #selector(toggleLogSessionAction(_:)), keyEquivalent: "")
+        logSessionItem.target = self
+        fileMenu.addItem(logSessionItem)
 
         fileMenu.addItem(.separator())
         let closeTab = NSMenuItem(title: "Close Tab", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")

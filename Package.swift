@@ -5,7 +5,8 @@ let package = Package(
     name: "NativeTerm",
     platforms: [.macOS(.v13)],
     dependencies: [
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.5.1")
+        // Bootstrapped by scripts/package_app.sh from a pinned SwiftTerm revision.
+        .package(path: ".deps/SwiftTerm")
     ],
     targets: [
         .executableTarget(
