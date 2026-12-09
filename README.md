@@ -9,7 +9,9 @@ A small native macOS (Apple Silicon) terminal app built with Swift + AppKit and 
 - Multiple tabs (one shell session per tab)
 - Customizable font and colors (live apply, persisted)
 - SFTP drag & drop upload from macOS Finder/Desktop to the remote server
-- With multiple tabs open, when there is a change in an unfocused tab the title changes to Bold for easy view 
+- With multiple tabs open, when there is a change in an unfocused tab the title changes to Bold for easy view
+- Save Session: Export the current terminal session and available scrollback to a text file
+- Session Logging: Start and stop logging terminal activity to a text file at any time
 - Keybindings:
   - `⌘T` — New Tab
   - `⌘W` — Close Tab
