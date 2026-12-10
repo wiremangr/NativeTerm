@@ -1,161 +1,92 @@
 diff --git a/Sources/SwiftTerm/Locked.swift b/Sources/SwiftTerm/Locked.swift
-index 20237e0..9cc7b85 100644
+index 20237e0..bd17b16 100644
 --- a/Sources/SwiftTerm/Locked.swift
 +++ b/Sources/SwiftTerm/Locked.swift
-@@ -106,6 +106,79 @@ private final class MutexVoidCallbackStorage: VoidCallbackStorage, Sendable {
+@@ -106,6 +106,7 @@ private final class MutexVoidCallbackStorage: VoidCallbackStorage, Sendable {
  }
  #endif
  
 +
-+private protocol BytesCallbackStorage: Sendable {
-+    func replace(with body: (@Sendable (ArraySlice<UInt8>) -> Void)?)
-+    func call(_ bytes: ArraySlice<UInt8>)
-+}
-+
-+private final class NSLockedBytesCallbackStorage: BytesCallbackStorage, @unchecked Sendable {
-+    private let lock = NSLock()
-+    private var body: (@Sendable (ArraySlice<UInt8>) -> Void)?
-+
-+    init(_ body: (@Sendable (ArraySlice<UInt8>) -> Void)?) {
-+        self.body = body
-+    }
-+
-+    func replace(with body: (@Sendable (ArraySlice<UInt8>) -> Void)?) {
-+        lock.lock()
-+        self.body = body
-+        lock.unlock()
-+    }
-+
-+    func call(_ bytes: ArraySlice<UInt8>) {
-+        lock.lock()
-+        let body = self.body
-+        lock.unlock()
-+        body?(bytes)
-+    }
-+}
-+
-+#if canImport(Synchronization)
-+@available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)
-+private final class MutexBytesCallbackStorage: BytesCallbackStorage, Sendable {
-+    private let body: Mutex<(@Sendable (ArraySlice<UInt8>) -> Void)?>
-+
-+    init(_ body: (@Sendable (ArraySlice<UInt8>) -> Void)?) {
-+        self.body = Mutex(body)
-+    }
-+
-+    func replace(with body: (@Sendable (ArraySlice<UInt8>) -> Void)?) {
-+        self.body.withLock { $0 = body }
-+    }
-+
-+    func call(_ bytes: ArraySlice<UInt8>) {
-+        let body = self.body.withLock { $0 }
-+        body?(bytes)
-+    }
-+}
-+#endif
-+
-+/// Stores a replaceable bytes callback without passing function values through a
-+/// generic container.
-+final class LockedBytesCallback: Sendable {
-+    private let storage: any BytesCallbackStorage
-+
-+    init(_ body: (@Sendable (ArraySlice<UInt8>) -> Void)? = nil) {
-+#if canImport(Synchronization)
-+        if #available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *) {
-+            storage = MutexBytesCallbackStorage(body)
-+        } else {
-+            storage = NSLockedBytesCallbackStorage(body)
-+        }
-+#else
-+        storage = NSLockedBytesCallbackStorage(body)
-+#endif
-+    }
-+
-+    func replace(with body: (@Sendable (ArraySlice<UInt8>) -> Void)?) {
-+        storage.replace(with: body)
-+    }
-+
-+    func call(_ bytes: ArraySlice<UInt8>) {
-+        storage.call(bytes)
-+    }
-+}
  /// Stores a replaceable callback without passing the function value through a
  /// generic container. Uses `Mutex` when the build and runtime support it, and
  /// falls back to `NSLock` on older systems.
 diff --git a/Sources/SwiftTerm/Mac/MacLocalTerminalView.swift b/Sources/SwiftTerm/Mac/MacLocalTerminalView.swift
-index a733796..f82733b 100644
+index a733796..5d158f5 100644
 --- a/Sources/SwiftTerm/Mac/MacLocalTerminalView.swift
 +++ b/Sources/SwiftTerm/Mac/MacLocalTerminalView.swift
-@@ -215,6 +215,7 @@ private final class LocalProcessTerminalViewProcessAdapter:
+@@ -208,6 +208,18 @@ public extension LocalProcessTerminalViewDelegate {
+     }
+ }
+ 
++/// Receives raw process output bytes for observation (for example session logging).
++/// Called on the process parse/IO thread; implementations must return quickly and
++/// must not assume main-thread execution.
++public protocol LocalProcessTerminalOutputObserver: AnyObject {
++    func localProcessTerminalDidReceiveOutput(_ bytes: [UInt8])
++}
++
++private struct WeakOutputObserver {
++    weak var value: (any LocalProcessTerminalOutputObserver)?
++}
++
++
+ private final class LocalProcessTerminalViewProcessAdapter:
+     LocalProcessDelegate, LocalProcessBorrowedDataDelegate, Sendable
+ {
+@@ -215,6 +227,7 @@ private final class LocalProcessTerminalViewProcessAdapter:
      private let frameSignal: FrameDriverSignal
      private let diagnosticsState: Locked<TerminalView.Diagnostics>
      private let outputHandler: LockedVoidCallback
-+    private let outputBytesHandler: LockedBytesCallback
++    private let outputObserver = Locked(WeakOutputObserver())
      private let windowSize = Locked(winsize())
      private let inputProcess = Locked(WeakLocalProcessInputReference())
      private let failureHandler: @MainActor @Sendable (LocalProcessError) -> Void
-@@ -224,12 +225,14 @@ private final class LocalProcessTerminalViewProcessAdapter:
-          frameSignal: FrameDriverSignal,
-          diagnosticsState: Locked<TerminalView.Diagnostics>,
-          outputHandler: LockedVoidCallback,
-+         outputBytesHandler: LockedBytesCallback,
-          failureHandler: @escaping @MainActor @Sendable (LocalProcessError) -> Void,
-          terminationHandler: @escaping @MainActor @Sendable (Int32?) -> Void) {
-         self.renderOwner = renderOwner
-         self.frameSignal = frameSignal
-         self.diagnosticsState = diagnosticsState
-         self.outputHandler = outputHandler
-+        self.outputBytesHandler = outputBytesHandler
-         self.failureHandler = failureHandler
+@@ -234,6 +247,10 @@ private final class LocalProcessTerminalViewProcessAdapter:
          self.terminationHandler = terminationHandler
      }
-@@ -270,6 +273,7 @@ private final class LocalProcessTerminalViewProcessAdapter:
-             diagnostics.batches += 1
-         }
-         outputHandler.call()
-+        outputBytesHandler.call(slice)
-         frameSignal.markDirty()
-     }
  
-@@ -283,6 +287,12 @@ private final class LocalProcessTerminalViewProcessAdapter:
++    func setOutputObserver(_ observer: (any LocalProcessTerminalOutputObserver)?) {
++        outputObserver.withLock { $0.value = observer }
++    }
++
+     func updateWindowSize(_ value: winsize) {
+         windowSize.withLock { $0 = value }
+     }
+@@ -270,6 +287,9 @@ private final class LocalProcessTerminalViewProcessAdapter:
              diagnostics.batches += 1
          }
          outputHandler.call()
-+        var copied = [UInt8]()
-+        copied.reserveCapacity(bytes.count)
-+        for i in 0..<bytes.count {
-+            copied.append(bytes[i])
++        if let observer = outputObserver.withLock({ $0.value }) {
++            observer.localProcessTerminalDidReceiveOutput(Array(slice))
 +        }
-+        outputBytesHandler.call(ArraySlice(copied))
          frameSignal.markDirty()
      }
  
-@@ -329,6 +339,7 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
-     public internal(set) var process: LocalProcess!
-     private var processAdapter: LocalProcessTerminalViewProcessAdapter!
-     nonisolated private let processOutputHandler = LockedVoidCallback()
-+    nonisolated private let processOutputBytesHandler = LockedBytesCallback()
+@@ -283,6 +303,14 @@ private final class LocalProcessTerminalViewProcessAdapter:
+             diagnostics.batches += 1
+         }
+         outputHandler.call()
++        if let observer = outputObserver.withLock({ $0.value }) {
++            var copied = [UInt8]()
++            copied.reserveCapacity(bytes.count)
++            for i in 0..<bytes.count {
++                copied.append(bytes[i])
++            }
++            observer.localProcessTerminalDidReceiveOutput(copied)
++        }
+         frameSignal.markDirty()
+     }
  
-     public override init (frame: CGRect)
-     {
-@@ -358,6 +369,7 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
-             frameSignal: frameSignal,
-             diagnosticsState: diagnosticsState,
-             outputHandler: processOutputHandler,
-+            outputBytesHandler: processOutputBytesHandler,
-             failureHandler: { [weak self] error in
-                 guard let self, let process = self.process else { return }
-                 self.processFailedToStart(process, error: error)
-@@ -386,6 +398,13 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
+@@ -386,6 +414,13 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
      public func setProcessOutputHandler(_ handler: (@Sendable () -> Void)?) {
          processOutputHandler.replace(with: handler)
      }
 +
-+    /// Installs a byte observer that runs on the process parse thread after an
-+    /// output batch is applied to the terminal. The handler receives the raw
-+    /// process bytes for observation (for example logging) and must return quickly.
-+    public func setProcessOutputBytesHandler(_ handler: (@Sendable (ArraySlice<UInt8>) -> Void)?) {
-+        processOutputBytesHandler.replace(with: handler)
++    /// Installs an output observer that receives raw process bytes on the process
++    /// parse/IO thread after output is applied to the terminal. The observer is
++    /// held weakly and must return quickly.
++    public func setProcessOutputObserver(_ observer: (any LocalProcessTerminalOutputObserver)?) {
++        processAdapter.setOutputObserver(observer)
 +    }
      
      /**

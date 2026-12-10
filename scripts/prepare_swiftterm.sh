@@ -7,7 +7,7 @@ SWIFTTERM_DIR="$DEPS_DIR/SwiftTerm"
 PATCH_FILE="$ROOT/patches/swiftterm-native-term.patch"
 
 SWIFTTERM_REF="2b534ab8baa1b692f53e820cfebf05f1acaa5085"
-EXPECTED_PATCH_SHA="89af1010a4536acf1dc7c6bcce59ba786dc5a5d9970937aaefe0236dddd5385c"
+EXPECTED_PATCH_SHA="29bbf06e476395e3deb5b42dd78e3b08ca385fe55e4d2fbd8921d911ff64f236"
 REPO_URL="https://github.com/migueldeicaza/SwiftTerm.git"
 
 fail() {

@@ -32,7 +32,7 @@ private struct TerminalPlainTextStreamDecoder {
     private var pendingUTF8: [UInt8] = []
     private var pendingCarriageReturn = false
 
-    mutating func append(_ bytes: ArraySlice<UInt8>) -> String {
+    mutating func append(_ bytes: [UInt8]) -> String {
         if bytes.isEmpty { return "" }
         pendingUTF8.append(contentsOf: bytes)
         let decoded = decodePendingUTF8(flush: false)
@@ -297,7 +297,7 @@ struct TerminalLaunchConfig {
 }
 
 @MainActor
-final class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate, NSTextFieldDelegate, NSMenuItemValidation {
+final class TerminalViewController: NSViewController, LocalProcessTerminalViewDelegate, LocalProcessTerminalOutputObserver, NSTextFieldDelegate, NSMenuItemValidation {
     private let terminalView: NativeTerminalView
     private var processStarted = false
     private var processRunning = false
@@ -369,11 +369,7 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         terminalView.processDelegate = self
         applyPreferences()
         setupContextMenu()
-        terminalView.setProcessOutputBytesHandler { [weak self] bytes in
-            DispatchQueue.main.async {
-                self?.handleTerminalOutputBatch(bytes)
-            }
-        }
+        terminalView.setProcessOutputObserver(self)
 
         NotificationCenter.default.addObserver(
             self,
@@ -822,7 +818,13 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         applyTabTitle()
     }
 
-    private func handleTerminalOutputBatch(_ bytes: ArraySlice<UInt8>) {
+    nonisolated func localProcessTerminalDidReceiveOutput(_ bytes: [UInt8]) {
+        DispatchQueue.main.async { [weak self] in
+            self?.handleTerminalOutputBatch(bytes)
+        }
+    }
+
+    private func handleTerminalOutputBatch(_ bytes: [UInt8]) {
         guard processRunning else { return }
         if let until = suppressUnreadUntil, Date() < until {
             appendLogOutput(bytes)
@@ -928,7 +930,7 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
         }
     }
 
-    private func appendLogOutput(_ bytes: ArraySlice<UInt8>) {
+    private func appendLogOutput(_ bytes: [UInt8]) {
         guard isLoggingSession, let handle = logFileHandle else { return }
         let text = logDecoder.append(bytes)
         guard !text.isEmpty else { return }
@@ -954,7 +956,7 @@ final class TerminalViewController: NSViewController, LocalProcessTerminalViewDe
 
     private func stripANSIForSave(_ text: String) -> String {
         var decoder = TerminalPlainTextStreamDecoder()
-        let cleaned = decoder.append(ArraySlice(text.utf8)) + decoder.finish()
+        let cleaned = decoder.append(Array(text.utf8)) + decoder.finish()
         return cleaned
     }
 

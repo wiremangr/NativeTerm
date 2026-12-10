@@ -12,8 +12,8 @@ MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 DEPS_DIR="$ROOT/.deps"
 SWIFTTERM_DIR="$DEPS_DIR/SwiftTerm"
-
-./scripts/prepare_swiftterm.sh
+# Pinned SwiftTerm revision for reproducible builds (avoid floating main).
+SWIFTTERM_REF="${SWIFTTERM_REF:-2b534ab8baa1b692f53e820cfebf05f1acaa5085}"
 
 mkdir -p "$ROOT/build"
 
@@ -46,9 +46,9 @@ package_bundle() {
     <key>CFBundleIdentifier</key>
     <string>dev.local.NativeTerm</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.1</string>
+    <string>1.0.2</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -76,6 +76,51 @@ PLIST
   echo "==> Code signing successful."
   echo "==> Done: $APP_DIR"
   echo "Run with: open \"$APP_DIR\""
+}
+
+prepare_swiftterm() {
+  local PATCH_FILE="$ROOT/patches/swiftterm-native-term.patch"
+  if [[ ! -f "$PATCH_FILE" ]]; then
+    echo "==> ERROR: SwiftTerm patch not found: $PATCH_FILE" >&2
+    exit 1
+  fi
+
+  if [[ ! -d "$SWIFTTERM_DIR/.git" ]]; then
+    echo "==> Fetching SwiftTerm (${SWIFTTERM_REF})..."
+    mkdir -p "$DEPS_DIR"
+    rm -rf "$SWIFTTERM_DIR"
+    mkdir -p "$SWIFTTERM_DIR"
+    git -C "$SWIFTTERM_DIR" init -q
+    git -C "$SWIFTTERM_DIR" remote add origin https://github.com/migueldeicaza/SwiftTerm.git
+    git -C "$SWIFTTERM_DIR" fetch --depth 1 origin "$SWIFTTERM_REF"
+    git -C "$SWIFTTERM_DIR" checkout --quiet FETCH_HEAD
+  else
+    echo "==> Using cached SwiftTerm at $SWIFTTERM_DIR (expected ref: $SWIFTTERM_REF)"
+    # Ensure the pinned revision is present/checked out.
+    if ! git -C "$SWIFTTERM_DIR" rev-parse --verify --quiet "${SWIFTTERM_REF}^{commit}" >/dev/null; then
+      git -C "$SWIFTTERM_DIR" fetch --depth 1 origin "$SWIFTTERM_REF"
+    fi
+    # Reset to a clean pinned revision before applying the local patch.
+    git -C "$SWIFTTERM_DIR" checkout --quiet "$SWIFTTERM_REF" 2>/dev/null || git -C "$SWIFTTERM_DIR" checkout --quiet FETCH_HEAD
+    git -C "$SWIFTTERM_DIR" reset --hard --quiet "$SWIFTTERM_REF"
+    git -C "$SWIFTTERM_DIR" clean -fdq
+  fi
+
+  echo "==> Applying SwiftTerm patch ($PATCH_FILE)..."
+  if git -C "$SWIFTTERM_DIR" apply --reverse --check "$PATCH_FILE" >/dev/null 2>&1; then
+    echo "==> SwiftTerm patch already applied."
+  else
+    git -C "$SWIFTTERM_DIR" apply --check "$PATCH_FILE"
+    git -C "$SWIFTTERM_DIR" apply "$PATCH_FILE"
+    echo "==> SwiftTerm patch applied."
+  fi
+
+  # Verify the patched API is present before any build path starts.
+  if ! grep -q "LocalProcessTerminalOutputObserver" "$SWIFTTERM_DIR/Sources/SwiftTerm/Mac/MacLocalTerminalView.swift"; then
+    echo "==> ERROR: SwiftTerm patch verification failed (observer API not found)." >&2
+    exit 1
+  fi
+  echo "==> SwiftTerm patch verified."
 }
 
 build_with_swiftpm() {
@@ -134,6 +179,9 @@ SWIFT
 
   package_bundle "$DEPS_DIR/$APP_NAME" "$DEPS_DIR/libSwiftTerm.dylib"
 }
+
+# Prepare patched SwiftTerm before either build path starts so both use the same dependency.
+prepare_swiftterm
 
 # Try SPM first; fall back to manual build (works around broken CLT SPM manifest linking on some systems).
 if build_with_swiftpm; then

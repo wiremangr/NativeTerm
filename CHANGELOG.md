@@ -2,6 +2,11 @@
 
 All notable changes to NativeTerm are documented in this file.
 
+## [1.0.2] - 2026-12-10
+
+### Fixed
+- **Crash during high terminal output (e.g. `htop`)**: replaced the crash-prone bytes-output callback hook with a weak protocol-based output observer using an owned `[UInt8]` payload. This removes the stored Swift-closure callback path that caused infinite recursion/stack overflow on the SwiftTerm IO reader thread. Save Session and Log Session behavior is unchanged.
+
 ## [1.0.1] - 2026-12-09
 
 ### Added
